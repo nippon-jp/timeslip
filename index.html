@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Psychedelic Neon Square Tunnel</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            overflow: hidden;
+            background-color: #000;
+        }
+        canvas {
+            display: block;
+        }
+        /* 画面の四隅を暗くし、スピード感を強調するビネット効果 */
+        #vignette {
+            position: absolute;
+            top: 0; left: 0; width: 100%; height: 100%;
+            background: radial-gradient(circle at center, rgba(0,0,0,0) 30%, rgba(0,0,0,1) 100%);
+            pointer-events: none;
+            z-index: 10;
+        }
+        #ui-text {
+            position: absolute;
+            bottom: 40px;
+            width: 100%;
+            text-align: center;
+            color: #fff;
+            font-family: 'Helvetica Neue', Arial, sans-serif;
+            font-size: 13px;
+            letter-spacing: 8px;
+            text-transform: uppercase;
+            pointer-events: none;
+            z-index: 20;
+            opacity: 0.7;
+            text-shadow: 0 0 10px rgba(255, 255, 255, 0.8);
+            animation: pulse 2s infinite alternate;
+        }
+        @keyframes pulse {
+            0% { opacity: 0.4; letter-spacing: 6px; }
+            100% { opacity: 1; letter-spacing: 10px; }
+        }
+    </style>
+</head>
+<body>
+    <div id="vignette"></div>
+    <div id="ui-text">SWIPE TO LOOK AROUND</div>
+
+    <!-- Three.js の読み込み -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script>
+        window.onload = function() {
+            // --- 基本セットアップ ---
+            const scene = new THREE.Scene();
+            
+            // カメラ設定 (視野角を広げてスピード感を強調)
+            const camera = new THREE.PerspectiveCamera(90, window.innerWidth / window.innerHeight, 0.1, 2000);
+            camera.position.z = 0;
+
+            const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            renderer.setClearColor(0x000000);
+            document.body.appendChild(renderer.domElement);
+
+            // --- 1. ネオン四角形トンネル (カスタムシェーダー) ---
+            // カメラは固定し、円筒のテクスチャ(UV)をスクロールさせることで無限前進を表現します
+            
+            const tunnelRadius = 45; // 急カーブでの壁抜けを防ぐため少し広げる
+            const tunnelLength = 2000; // カーブが見えやすいように少し延長
+            // 円筒ジオメトリ (内側を見る)
+            const tubeGeo = new THREE.CylinderGeometry(tunnelRadius, tunnelRadius, tunnelLength, 64, 300, true);
+            tubeGeo.rotateX(Math.PI / 2);
+            tubeGeo.translate(0, 0, -tunnelLength / 2); // 手前から奥へ配置
+
+            // 画像の「ネオン四角形」を描画するためのGLSLシェーダーマテリアル
+            const tubeMat = new THREE.ShaderMaterial({
+                uniforms: {
+                    time: { value: 0 },
+                    travelSpeed: { value: 450.0 }, // 進行スピードをアップ
+                    uvSpeed: { value: 450.0 / 2000.0 }
+                },
+                vertexShader: `
+                    uniform float time;
+                    uniform float travelSpeed;
+                    varying vec2 vUv;
+                    varying float vDepth;
+
+                    // トンネルの蛇行経路を計算する関数（上下左右の急角度カーブ）
+                    vec2 getPathOffset(float z) {
+                        float a = z * 0.0025;
+                        float b = z * 0.0018;
+                        // 複数の波を合成して、予測不能な急カーブを作り出す
+                        return vec2(
+                            sin(a) * 350.0 + sin(a * 2.3) * 150.0 + cos(a * 0.7) * 200.0,
+                            cos(b) * 300.0 + sin(b * 1.9) * 120.0 + sin(b * 0.8) * 180.0
+                        );
+                    }
+
+                    void main() {
+                        vUv = uv;
+                        vec3 pos = position;
+                        
+                        // 蛇行計算：仮想的なZ座標に基づいてオフセットを計算
+                        float virtualZ = pos.z - time * travelSpeed;
+                        float cameraVirtualZ = -time * travelSpeed;
+                        
+                        // カメラ位置（z=0）を基準にした相対的な曲がり具合
+                        vec2 offset = getPathOffset(virtualZ) - getPathOffset(cameraVirtualZ);
+                        
+                        pos.x += offset.x;
+                        pos.y += offset.y;
+
+                        vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
+                        vDepth = -mvPosition.z; // カメラからの距離
+                        gl_Position = projectionMatrix * mvPosition;
+                    }
+                `,
+                fragmentShader: `
+                    uniform float time;
+                    uniform float uvSpeed;
+                    varying vec2 vUv;
+                    varying float vDepth;
+
+                    // HSVからRGBへ変換する関数（サイケデリックな色変化用）
+                    vec3 hsv2rgb(vec3 c) {
+                        vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+                        vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+                        return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+                    }
+
+                    void main() {
+                        vec2 uv = vUv;
+                        
+                        // 1. 無限前進スクロール（奥から手前へ）
+                        uv.y -= time * uvSpeed;
+                        
+                        // 2. サイケデリックな回転・ねじれエフェクト
+                        // 時間経過と奥行き(y)に応じて回転を加える
+                        uv.x += time * 0.05 + vUv.y * 0.8;
+
+                        // 3. 四角形グリッドの生成
+                        float repeatX = 16.0; // 円周方向の四角形の数
+                        float repeatY = 200.0; // トンネル延長に合わせて四角形の数を増加（縦横比を維持）
+                        
+                        // 各セルを -0.5 ~ 0.5 のローカル座標に
+                        vec2 localUv = fract(uv * vec2(repeatX, repeatY)) - 0.5;
+                        
+                        // 正方形からの距離(SDF)を計算
+                        vec2 absUv = abs(localUv);
+                        float maxDist = max(absUv.x, absUv.y);
+                        
+                        // 四角形のサイズと線の太さ
+                        float boxRadius = 0.35; // 0.5にすると隙間がなくなる
+                        float thickness = 0.04;
+                        
+                        // ネオンの芯（シャープな線）とグロー（ぼんやりした光）
+                        float distToBox = abs(maxDist - boxRadius);
+                        float line = smoothstep(thickness, 0.0, distToBox);
+                        float glow = smoothstep(thickness * 5.0, 0.0, distToBox) * 0.6;
+                        float intensity = max(line, glow);
+                        
+                        // 4. フォグ効果（奥に行くほど黒くフェードアウト）
+                        float fog = exp(-vDepth * 0.0025);
+                        
+                        // 5. グラデーションカラーの計算
+                        // 手前から奥へ（赤→黄→水色→青→紫）と色がループして変化する
+                        float hue = fract(vUv.y * 3.0 - time * 0.2);
+                        vec3 color = hsv2rgb(vec3(hue, 0.9, 1.0));
+                        
+                        // 加算合成用に、透明度ではなくRGBの値自体を暗くする
+                        gl_FragColor = vec4(color * intensity * fog, 1.0);
+                    }
+                `,
+                transparent: true,
+                blending: THREE.AdditiveBlending, // 光の重なりを表現
+                side: THREE.BackSide, // トンネルの内壁を描画
+                depthWrite: false
+            });
+
+            const tunnel = new THREE.Mesh(tubeGeo, tubeMat);
+            scene.add(tunnel);
+
+            // --- 3. インタラクション (マウス/タッチでの視点移動) ---
+            let targetX = 0;
+            let targetY = 0;
+            let mouseX = 0;
+            let mouseY = 0;
+            
+            let isDragging = false;
+            let previousX = 0;
+            let previousY = 0;
+
+            // マウス操作（ドラッグで視点変更）
+            document.addEventListener('mousedown', (e) => {
+                isDragging = true;
+                previousX = e.clientX;
+                previousY = e.clientY;
+            });
+            document.addEventListener('mouseup', () => {
+                isDragging = false;
+            });
+            document.addEventListener('mousemove', (e) => {
+                if (isDragging) {
+                    const deltaX = e.clientX - previousX;
+                    const deltaY = e.clientY - previousY;
+                    targetX -= deltaX * 0.01;
+                    targetY += deltaY * 0.01;
+                    previousX = e.clientX;
+                    previousY = e.clientY;
+                }
+            });
+            
+            // タッチ操作（スワイプで視点変更）
+            document.addEventListener('touchstart', (e) => {
+                isDragging = true;
+                previousX = e.touches[0].clientX;
+                previousY = e.touches[0].clientY;
+            }, { passive: false });
+            document.addEventListener('touchend', () => {
+                isDragging = false;
+            });
+            document.addEventListener('touchmove', (e) => {
+                if (isDragging) {
+                    const deltaX = e.touches[0].clientX - previousX;
+                    const deltaY = e.touches[0].clientY - previousY;
+                    targetX -= deltaX * 0.01;
+                    targetY += deltaY * 0.01;
+                    previousX = e.touches[0].clientX;
+                    previousY = e.touches[0].clientY;
+                }
+            }, { passive: false });
+
+            window.addEventListener('resize', () => {
+                camera.aspect = window.innerWidth / window.innerHeight;
+                camera.updateProjectionMatrix();
+                renderer.setSize(window.innerWidth, window.innerHeight);
+            });
+
+
+            // --- 4. アニメーションループ ---
+            const clock = new THREE.Clock();
+            const travelSpeed = 450.0; // シェーダーと同期
+
+            // JS側でも同じ蛇行経路を計算（カメラ追従用）
+            function getPathOffset(z) {
+                const a = z * 0.0025;
+                const b = z * 0.0018;
+                return {
+                    x: Math.sin(a) * 350.0 + Math.sin(a * 2.3) * 150.0 + Math.cos(a * 0.7) * 200.0,
+                    y: Math.cos(b) * 300.0 + Math.sin(b * 1.9) * 120.0 + Math.sin(b * 0.8) * 180.0
+                };
+            }
+
+            function animate() {
+                requestAnimationFrame(animate);
+                
+                const elapsedTime = clock.getElapsedTime();
+
+                // シェーダーの時間を更新 (壁面が前進し、色が変わる)
+                tubeMat.uniforms.time.value = elapsedTime;
+
+                // 指を離したら視点をゆっくり正面に戻す
+                if (!isDragging) {
+                    targetX *= 0.95;
+                    targetY *= 0.95;
+                }
+                
+                // 視点の移動量に制限をかける（トンネルの壁を突き抜けないように）
+                targetX = Math.max(-1.5, Math.min(1.5, targetX));
+                targetY = Math.max(-1.5, Math.min(1.5, targetY));
+
+                // マウス追従による視点移動（滑らかに）
+                mouseX += (targetX - mouseX) * 0.1;
+                mouseY += (targetY - mouseY) * 0.1;
+                
+                const cameraVirtualZ = -elapsedTime * travelSpeed;
+                const camOffset = getPathOffset(cameraVirtualZ);
+
+                // 蛇行に合わせたカメラの視点（LookAt）と傾き（Bank）
+                const lookAheadZ = -300.0; // 300ユニット先を見る
+                const lookAheadVirtualZ = lookAheadZ - elapsedTime * travelSpeed;
+                const lookAheadOffset = getPathOffset(lookAheadVirtualZ);
+                
+                // バンク（傾き）計算用に少し手前のカーブも取得
+                const lookAheadZ_near = -100.0;
+                const lookAheadVirtualZ_near = lookAheadZ_near - elapsedTime * travelSpeed;
+                const lookAheadOffset_near = getPathOffset(lookAheadVirtualZ_near);
+                
+                // 視線先にスワイプ量を大きく加算して周りを見回せるようにする
+                const targetFocusX = lookAheadOffset.x - camOffset.x + mouseX * 250;
+                const targetFocusY = lookAheadOffset.y - camOffset.y + mouseY * 250;
+
+                // カメラ位置もスワイプに合わせて移動させる
+                camera.position.x = mouseX * 8;
+                camera.position.y = mouseY * 8;
+                
+                // カーブの先を見つめる
+                camera.lookAt(targetFocusX, targetFocusY, lookAheadZ);
+                
+                // カーブの曲がり具合に合わせてカメラをダイナミックに傾ける（ロール）
+                const curveDeltaX = lookAheadOffset_near.x - camOffset.x;
+                const bankAngle = curveDeltaX * 0.005; // 急カーブに合わせて傾き係数を少し調整
+                camera.rotation.z += bankAngle + mouseX * 0.3; // 視点移動時も体を傾ける
+
+                // レンダリング
+                renderer.render(scene, camera);
+            }
+
+            animate();
+        };
+    </script>
+</body>
+</html>
